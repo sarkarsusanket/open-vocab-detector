@@ -1,11 +1,13 @@
-"""OWL-ViT-style open-vocabulary detection heads on a frozen CLIP ViT-B/32 backbone.
+"""OWL-ViT-style open-vocabulary detection heads on a CLIP backbone.
 
 Architecture (OWL-ViT v1, Minderer et al. 2022 — "Simple Open-Vocabulary Object
 Detection with Vision Transformers"), PyTorch, trained for EO use cases:
 
-  FROZEN (from our VLM checkpoint, ``last.ckpt``)
-    image tower : CLIP ViT-B/32  -> 49 patch tokens in the 512-d joint space (7x7 grid @224px)
-    text tower  : CLIP           -> query embeddings (EOS-pooled, 512-d)
+  BACKBONE (any module with forward_image / forward_text; see src/train/backbone.py)
+    image tower : CLIP vision encoder -> patch tokens in the joint space
+                  (e.g. ViT-L/14 @448px: 1024 tokens x 768-d, position embeddings
+                  interpolated to the input resolution)
+    text tower  : CLIP           -> query embeddings (EOS-pooled)
 
   TRAINED FROM SCRATCH (this file)
     class_head  : "linear probe"  Linear(512 -> 512) mapping patch tokens into the joint space
@@ -193,13 +195,13 @@ giou_rows = quad_iou_rows
 # model
 # --------------------------------------------------------------------------- #
 class OwlViTDetector(nn.Module):
-    """Frozen CLIP ViT-B/32 + trainable OWL-ViT detection heads (class MLP probe + box MLP).
+    """CLIP backbone (frozen or fine-tuned) + trainable OWL-ViT detection heads.
 
     ``clip`` is any module exposing:
       forward_image(image) -> (B, D) cls features
       forward_image(image, return_patches=True) -> (cls (B, D), patches (B, T, D))
       forward_text(input_ids, attention_mask) -> (Q, D)
-    (i.e. ``open-vlm/src/model.py::OpenAICLIP``).
+    (``open-vlm/src/model.py::OpenAICLIP`` or ``src.train.backbone._HFClipAdapter``).
     """
 
     def __init__(self, clip, embed_dim: int = 512, hidden_dim: Optional[int] = None,
@@ -256,7 +258,7 @@ class OwlViTDetector(nn.Module):
         return (image - mean) / std
 
     def image_features(self, image: torch.Tensor) -> torch.Tensor:
-        """(B,3,224,224) in [0,1] -> (B, T, D) patch tokens.
+        """(B,3,H,W) in [0,1] -> (B, T, D) patch tokens.
 
         Frozen backbone: computed under no_grad and detached (cheaper, no
         activation storage). Unfrozen: gradients flow into the image tower.

@@ -37,6 +37,8 @@ def parse_args():
     p.add_argument("--weights", default="/data/susanket/ovod/owlvit-base-patch32", help="HF base weights (hf backend)")
     p.add_argument("--ckpt", default="/data/susanket/vlm/reasoning-finetune/lightning_logs/version_0/checkpoints/last.ckpt",
                    help="CLIP backbone (ours backend)")
+    p.add_argument("--model-id", default="/data/susanket/vlm/checkpoints/Pretrained",
+                   help="HF CLIP model dir for ours backend when the head checkpoint uses --backbone-kind hf")
     p.add_argument("--open-vlm-repo", default="/home/susanket/open-vlm")
     p.add_argument("--data-root", default="/data/susanket/data/obj-det-aug")
     p.add_argument("--split", default="val")
@@ -88,26 +90,36 @@ class HFBackend:
 
 class OursBackend:
     def __init__(self, args, device, cats):
-        from src.train.backbone import load_frozen_clip
+        from transformers import AutoTokenizer
         from src.train.owlvit import OwlViTDetector
-        clip = load_frozen_clip(args.ckpt, repo=args.open_vlm_repo, freeze=True)
-        self.mine = OwlViTDetector(clip, embed_dim=512, freeze_clip=True).to(device)
+        cfg = {}
         if args.head:
             ck = torch.load(args.head, map_location="cpu", weights_only=True)
+            cfg = ck.get("config", {}) or {}
+        self.image_size = int(cfg.get("image_size", 224))
+        if cfg.get("backbone_kind") == "hf":
+            from src.train.backbone import load_hf_clip
+            clip = load_hf_clip(cfg.get("model_id", args.model_id), freeze=True)
+            embed_dim = clip.embed_dim
+            tok_name = "openai/clip-vit-large-patch14"
+        else:
+            from src.train.backbone import load_frozen_clip
+            clip = load_frozen_clip(args.ckpt, repo=args.open_vlm_repo, freeze=True)
+            embed_dim = int(cfg.get("embed_dim", 512))
+            tok_name = "openai/clip-vit-base-patch16"
+        self.mine = OwlViTDetector(clip, embed_dim=embed_dim, freeze_clip=True).to(device)
+        if args.head:
             self.mine.load_state_dict(ck["state"], strict=False)
         self.mine.eval()
-        from transformers import AutoTokenizer
-        self.tok = AutoTokenizer.from_pretrained("openai/clip-vit-base-patch16")
+        self.tok = AutoTokenizer.from_pretrained(tok_name)
         self.cats = cats
 
     @torch.no_grad()
     def forward(self, pv, bank_ids, bank_mask, device):
         B = pv.shape[0]
         N = bank_ids.shape[0]
-        mean = torch.tensor(CLIP_MEAN, device=device).view(1, 3, 1, 1)
-        std = torch.tensor(CLIP_STD, device=device).view(1, 3, 1, 1)
-        images = (pv.to(device) - mean) / std
-        patches = self.mine.image_features(images)                       # (B, T, D)
+        # image_features normalizes CLIP stats internally — pass raw [0,1] pv.
+        patches = self.mine.image_features(pv.to(device))               # (B, T, D)
         class_feats = F.normalize(self.mine.class_head(patches), dim=-1)
         bank = self.mine.text_features(bank_ids.to(device), bank_mask.to(device))
         all_q = torch.cat([bank, F.normalize(self.mine.no_obj.float(), dim=-1)[None]], dim=0)
@@ -125,7 +137,14 @@ def main():
     torch.manual_seed(args.seed)
     device = torch.device("cuda")
 
-    ds = ObjDetAugDataset(args.data_root, split=args.split, image_size=(768 if args.backend == "hf" else 224),
+    _img_px = 768 if args.backend == "hf" else None
+    if args.backend == "ours" and args.head:
+        try:
+            _cfg = torch.load(args.head, map_location="cpu", weights_only=True).get("config", {}) or {}
+            _img_px = int(_cfg.get("image_size", 224))
+        except Exception:
+            _img_px = 224
+    ds = ObjDetAugDataset(args.data_root, split=args.split, image_size=_img_px,
                           max_samples=args.num_samples, seed=args.seed)
     cats = ds.categories
     N = len(cats)

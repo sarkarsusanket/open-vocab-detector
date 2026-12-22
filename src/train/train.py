@@ -30,7 +30,10 @@ import glob
 import json
 import math
 import os
+import random
 import time
+
+import numpy as np
 
 import torch
 import torch.distributed as dist
@@ -43,8 +46,27 @@ from torch.utils.data import DataLoader
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--ckpt", default="/data/susanket/vlm/reasoning-finetune/lightning_logs/version_0/checkpoints/last.ckpt",
-                   help="open-vlm Lightning checkpoint (frozen CLIP ViT-B/32 backbone)")
+                   help="open-vlm Lightning checkpoint (frozen CLIP ViT-B/32 backbone; --backbone-kind openvlm only)")
     p.add_argument("--open-vlm-repo", default=os.environ.get("OPEN_VLM_REPO", "/home/susanket/open-vlm"))
+    p.add_argument("--backbone-kind", choices=["hf", "openvlm"], default="hf",
+                   help="hf: Hugging Face CLIPModel (ViT-L/14) via src.train.backbone.load_hf_clip; "
+                        "openvlm: legacy open-vlm ViT-B/32 Lightning checkpoint (--ckpt)")
+    p.add_argument("--model-id", default="/data/susanket/vlm/checkpoints/Pretrained",
+                   help="HF model id or local directory for --backbone-kind hf")
+    p.add_argument("--image-size", type=int, default=448,
+                   help="square model input (448 = 32x32 tokens with patch 14; 224 = 16x16)")
+    p.add_argument("--negatives", type=int, default=32,
+                   help="absent-category query negatives added to each batch's bank "
+                        "(hard-negative mining by co-occurrence + frequency; 0 = off)")
+    p.add_argument("--balance-alpha", type=float, default=0.5,
+                   help="class-balanced sampling exponent (0 = uniform shuffle; see ObjDetAugDataset)")
+    p.add_argument("--balance-cap", type=float, default=10.0,
+                   help="clip bound for balanced-sampling weights (x median)")
+    p.add_argument("--split-at", type=int, default=1024,
+                   help="images with more than this many boxes are split into quadrant sub-crops; "
+                        "None/0 = never split")
+    p.add_argument("--no-augment", action="store_true",
+                   help="disable flip/90-degree-rotation augmentation (obj-det-aug only)")
     p.add_argument("--parquet-dir", default="/data/susanket/vlm/datav0")
     p.add_argument("--masks-dir", default="/data/susanket/vlm/datav0/masks")
     p.add_argument("--train-blocks", nargs="*", default=None,
@@ -102,6 +124,47 @@ def discover_blocks(args):
     return keep
 
 
+def sample_negatives(rng, categories, cat_freq, cooc, present_names, n_neg):
+    """Hard-negative query strings absent from this batch (point 2).
+
+    Candidates are scored by (a) co-occurrence with the batch's present
+    categories — categories that often appear *alongside* what is present are
+    the confusable ones a grounder must reject — and (b) global frequency
+    (common categories are the other hard negatives). Sampled without
+    replacement with probability proportional to
+    ``(1 + cooc_score) * freq**0.25``. Returns names, possibly fewer than
+    ``n_neg`` if the vocabulary is exhausted.
+    """
+    if n_neg <= 0:
+        return []
+    present = set(present_names)
+    absent = [i for i, c in enumerate(categories) if c not in present]
+    if not absent:
+        return []
+    n_neg = min(n_neg, len(absent))
+    if cooc is not None:
+        p_idx = [categories.index(c) for c in present]
+        score = np.asarray([float(cooc[i, p_idx].sum()) for i in absent]) + 1.0
+    else:
+        score = np.ones(len(absent), dtype=np.float64)
+    w = score * np.power(np.maximum(cat_freq[absent], 1.0), 0.25)
+    w = w / w.sum()
+    chosen = []
+    remaining = list(range(len(absent)))
+    for _ in range(n_neg):
+        r = rng.random() * float(w[remaining].sum())
+        acc, pick = 0.0, remaining[-1]
+        for j in remaining:
+            acc += float(w[j])
+            if r <= acc:
+                pick = j
+                break
+        chosen.append(categories[absent[pick]])
+        w[pick] = 0.0
+        remaining.remove(pick)
+    return chosen
+
+
 def to_device(batch: dict, device: torch.device) -> dict:
     """Move tensors to `device`, including lists of tensors (gt_boxes / gt_qidx)."""
     out = {}
@@ -136,7 +199,7 @@ def main():
     is_main = local_rank == 0
 
     from transformers import AutoTokenizer
-    from src.train.backbone import load_frozen_clip
+    from src.train.backbone import load_frozen_clip, load_hf_clip
     from src.train.owlvit import OwlViTDetector, count_trainable
     from src.train.data import EoMaskDataset
 
@@ -144,20 +207,37 @@ def main():
 
     if args.objdet_aug:
         from src.train.objdet_aug import ObjDetAugDataset
-        ds = ObjDetAugDataset(args.objdet_aug, split="train", image_size=224, seed=args.seed)
+        ds = ObjDetAugDataset(args.objdet_aug, split="train", image_size=args.image_size,
+                              seed=args.seed, augment=not args.no_augment,
+                              balance_alpha=args.balance_alpha, balance_cap=args.balance_cap,
+                              split_at=(args.split_at or None), max_boxes=None)
     else:
         files = discover_blocks(args)
-        ds = EoMaskDataset(files, args.masks_dir, image_size=224, seed=args.seed,
+        ds = EoMaskDataset(files, args.masks_dir, image_size=args.image_size, seed=args.seed,
                            max_coverage=(args.max_coverage if args.max_coverage < 1.0 else None),
                            exclude_names=() if args.no_stoplist else None)
     ds.rank, ds.world_size = local_rank, world_size   # DDP data sharding (inherited by forked workers)
+
+    if args.backbone_kind == "hf":
+        clip = load_hf_clip(args.model_id, freeze=not args.unfreeze_clip)
+        embed_dim, patch_size = clip.embed_dim, clip.patch_size
+        tokenizer_name = "openai/clip-vit-large-patch14"
+        backbone_desc = f"HF CLIPModel {args.model_id} (embed {embed_dim}, patch {patch_size})"
+    else:
+        clip = load_frozen_clip(args.ckpt, repo=args.open_vlm_repo, freeze=not args.unfreeze_clip)
+        embed_dim, patch_size = 512, 32
+        tokenizer_name = "openai/clip-vit-base-patch16"
+        backbone_desc = f"open-vlm ViT-B/32 {args.ckpt} (embed 512, patch 32)"
 
     if is_main:
         print(f"GPUs         : {world_size} (DDP)" if distributed else f"GPU          : {os.environ.get('CUDA_VISIBLE_DEVICES')}")
         if distributed:
             print(f"note         : --batch-size is PER-GPU; effective batch = {args.batch_size * world_size}")
         if args.objdet_aug:
-            print(f"data         : obj-det-aug | {ds.n} train samples | {len(ds.categories)} categories")
+            print(f"data         : obj-det-aug | {ds.n} train samples | {len(ds.categories)} categories "
+                  f"| image {args.image_size}px | augment={not args.no_augment} "
+                  f"| balance alpha={args.balance_alpha} cap={args.balance_cap} "
+                  f"| negatives/batch={args.negatives} | split_at={args.split_at}")
             if args.epochs is not None:
                 args.steps = int(round(args.epochs * ds.n / (args.batch_size * world_size)))
                 print(f"plan         : {args.epochs} epochs -> {args.steps} steps @ batch {args.batch_size} x {world_size} GPU(s)")
@@ -171,23 +251,37 @@ def main():
             print(f"val block    : {args.val_block}")
             print(f"filters      : max-coverage={ds.max_coverage if ds.max_coverage is not None else 'off'} | "
                   f"stoplist={'off' if args.no_stoplist else f'{len(ds.exclude_names)} generic names'}")
-        print(f"backbone ckpt: {args.ckpt}")
+        print(f"backbone     : {backbone_desc} | input {args.image_size}px -> {(args.image_size // patch_size) ** 2} tokens")
 
-    clip = load_frozen_clip(args.ckpt, repo=args.open_vlm_repo, freeze=not args.unfreeze_clip)
-    model = OwlViTDetector(clip, embed_dim=512, freeze_clip=not args.unfreeze_clip).to(device)
+    model = OwlViTDetector(clip, embed_dim=embed_dim, freeze_clip=not args.unfreeze_clip).to(device)
     n_train = count_trainable(model)
     n_frozen = sum(p.numel() for p in clip.parameters() if not p.requires_grad)
     n_clip_train = sum(p.numel() for p in clip.parameters() if p.requires_grad)
     if is_main:
         print(f"mode         : {f'END-TO-END (backbone @ lr {args.clip_lr:.0e})' if args.unfreeze_clip else 'frozen backbone, heads only'}")
         print(f"trainable    : {n_train/1e6:.2f}M params (heads" + (f" + CLIP {n_clip_train/1e6:.1f}M" if args.unfreeze_clip else "") + ")")
-        print(f"frozen       : {n_frozen/1e6:.1f}M params (CLIP ViT-B/32)" if not args.unfreeze_clip else "")
+        if not args.unfreeze_clip:
+            print(f"frozen       : {n_frozen/1e6:.1f}M params ({backbone_desc})")
 
-    tokenizer = AutoTokenizer.from_pretrained("openai/clip-vit-base-patch16")
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+
+    neg_rng = random.Random(args.seed)
+    all_categories = list(getattr(ds, "categories", []))
+    cat_freq = getattr(ds, "cat_freq", None)
+    cooc = getattr(ds, "cooc", None)
 
     def collate(batch):
         images = torch.stack([b["image"] for b in batch])
-        bank = sorted({q for b in batch for q in b["queries"]})
+        present = {q for b in batch for q in b["queries"]}
+        # point 2: add hard negatives (absent categories) so the class CE learns
+        # "not this object" instead of only "present vs background". With no
+        # category stats (parquet path) fall back to present-only banks.
+        if all_categories and cat_freq is not None and args.negatives > 0:
+            negs = sample_negatives(neg_rng, all_categories, cat_freq, cooc,
+                                    sorted(present), args.negatives)
+        else:
+            negs = []
+        bank = sorted(present | set(negs))
         q2i = {q: i for i, q in enumerate(bank)}
         gt_boxes = [b["boxes"] for b in batch]
         gt_qidx = [torch.tensor([q2i[q] for q in b["queries"]], dtype=torch.long) for b in batch]
@@ -312,8 +406,13 @@ def main():
             print(f"[rank {local_rank}] step {step} pre-forward: n_img={len(g_per_img)} "
                   f"total_gt={sum(g_per_img)} G[:8]={g_per_img[:8]}", flush=True)
         opt.zero_grad(set_to_none=True)
-        loss, stats = model(batch["images"], batch["gt_boxes"], batch["gt_qidx"],
-                            batch["bank_ids"], batch["bank_mask"])
+        # bf16 mixed precision (params stay fp32; no GradScaler needed for
+        # bf16). The frozen ViT-L tower dominates compute at 448px, so this
+        # is the main speed lever; heads train in the same autocast context.
+        with torch.autocast("cuda", dtype=torch.bfloat16,
+                            enabled=(device.type == "cuda")):
+            loss, stats = model(batch["images"], batch["gt_boxes"], batch["gt_qidx"],
+                                batch["bank_ids"], batch["bank_mask"])
         if distributed and step == start_step + 1:
             print(f"[rank {local_rank}] step {step} post-forward: loss={stats['loss']:.4f} "
                   f"matched={stats['matched']}", flush=True)
@@ -340,7 +439,7 @@ def main():
             clip_lr_now = opt.param_groups[1]["lr"] if len(opt.param_groups) > 1 else None
             msg = (f"step {step:>6}/{args.steps} | loss {stats['loss']:.4f} "
                    f"(cls {stats['cls']:.4f}, box {stats['box']:.4f}) | "
-                   f"matched {stats['matched']}/{batch['images'].shape[0]*49} "
+                   f"matched {stats['matched']}/{batch['images'].shape[0]*(args.image_size // patch_size) ** 2} "
                    f"meanIoU {stats['mean_match_iou']:.3f} | lr {head_lr:.2e}"
                    + (f", clip {clip_lr_now:.2e}" if clip_lr_now is not None else "")
                    + f" | {sps:.1f} img/s")
@@ -364,10 +463,14 @@ def main():
                 last = "heads-last.pt"
             ck = dict(state=state, step=step, stats=stats,
                       config=dict(ckpt=args.ckpt, open_vlm_repo=args.open_vlm_repo,
+                                  backbone_kind=args.backbone_kind, model_id=args.model_id,
                                   data=args.objdet_aug or "datav0",
                                   batch_size=args.batch_size, lr=args.lr,
                                   unfreeze_clip=bool(args.unfreeze_clip), clip_lr=args.clip_lr,
-                                  seed=args.seed, image_size=224, embed_dim=512))
+                                  seed=args.seed, image_size=args.image_size, embed_dim=embed_dim,
+                                  negatives=args.negatives,
+                                  balance_alpha=args.balance_alpha, balance_cap=args.balance_cap,
+                                  split_at=args.split_at, augment=not args.no_augment))
             torch.save(ck, os.path.join(args.out_dir, name))
             torch.save(ck, os.path.join(args.out_dir, last))
             print(f"saved checkpoint -> {os.path.join(args.out_dir, name)}", flush=True)
