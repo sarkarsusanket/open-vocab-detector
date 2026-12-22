@@ -135,17 +135,25 @@ def quad_iou_grid(a4: torch.Tensor, b4: torch.Tensor,
                   n: int = GRID_IOU_N, t: float = GRID_IOU_T) -> torch.Tensor:
     """IoU of (M,4,2) vs (M,4,2) quads, differentiable in the corners.
 
-    Assumes the quads are in positive-area (CCW-in-this-frame) cyclic order — the
-    canonical form — so "inside" = cross(edge, p - a) >= 0 for every edge.
+    Both quads are canonicalized first (positive signed area, fixed start
+    corner), so "inside" = cross(edge, p - a) >= 0 for every edge regardless
+    of the winding the box head currently predicts. Edges are unit-normalized
+    before the cross product so `cross` is a true signed *distance* — without
+    this, small boxes have |cross| << t everywhere and coverage saturates
+    near 0.5, giving ~0.8 IoU for disjoint tiny boxes.
     """
     dev = a4.device
     g = torch.linspace(0.5 / n, 1 - 0.5 / n, n, device=dev)
     xs, ys = torch.meshgrid(g, g, indexing="ij")
     pts = torch.stack([xs.flatten(), ys.flatten()], dim=-1)          # (P, 2)
 
+    a4 = canonicalize(a4)
+    b4 = canonicalize(b4)
+
     def coverage(corners: torch.Tensor) -> torch.Tensor:             # (M, P)
         a = corners
         e = torch.roll(corners, -1, dims=1) - corners                # (M, 4, 2)
+        e = e / e.norm(dim=-1, keepdim=True).clamp(min=1e-6)         # unit edges -> true signed distance
         d = pts[None] - a[:, :, None, :]                             # (M, 4, P, 2)
         ex = e[:, :, 0].unsqueeze(-1)                                # (M, 4, 1)
         ey = e[:, :, 1].unsqueeze(-1)                                # (M, 4, 1)

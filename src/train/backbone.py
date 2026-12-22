@@ -92,7 +92,12 @@ class _HFClipAdapter(nn.Module):
         interp = image.shape[-1] != native or image.shape[-2] != native
         hidden = self.model.vision_model(
             pixel_values=image, interpolate_pos_encoding=interp).last_hidden_state
-        # drop CLS, project 1024-d vision hidden -> joint space
+        # Drop CLS, project raw vision hidden -> joint space. NOTE: do NOT
+        # apply post_layernorm here — HF applies it only to the CLS pooler
+        # output, and the detection heads are trained on these unnormalized
+        # features (applying it halves matched IoU for a trained checkpoint).
+        # Side effect: post_layernorm gets no gradient in unfrozen runs;
+        # acceptable single-GPU, would need handling if DDP is ever used.
         patches = self.model.visual_projection(hidden[:, 1:, :])
         return hidden[:, :1], patches
 

@@ -378,14 +378,18 @@ class ObjDetAugDataset(IterableDataset):
             wseed = self.seed * 1000 + global_idx
         else:
             global_idx, wseed = rank, self.seed * 1000 + rank
-        rng = np.random.RandomState((wseed + self.epoch * 7919) % (2 ** 32))
+        rng = np.random.RandomState((wseed + self.epoch * 7919) % (2 ** 32))  # augmentation only
+        # The epoch permutation/draw must be IDENTICAL in every worker/rank:
+        # workers take strided slices of it, so per-worker seeds would make
+        # the permutations differ and samples overlap / get skipped.
+        perm_rng = np.random.RandomState((self.seed * 1000 + self.epoch * 7919) % (2 ** 32))
         if self._weights is not None:
             # class-balanced draw with replacement: exactly `n` draws/epoch
             p = self._weights / self._weights.sum()
-            idx = rng.choice(self.n, size=self.n, replace=True, p=p)
+            idx = perm_rng.choice(self.n, size=self.n, replace=True, p=p)
         else:
             idx = np.arange(self.n)
-            rng.shuffle(idx)
+            perm_rng.shuffle(idx)
         if info is not None:
             idx = idx[global_idx :: world * info.num_workers]
         else:
