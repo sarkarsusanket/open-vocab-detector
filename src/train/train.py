@@ -1,485 +1,391 @@
-"""Train the OWL-ViT detection heads (class linear probe + box MLP) on the EO mask data.
-
-By default the CLIP ViT-B/32 backbone from the open-vlm ``last.ckpt`` is FROZEN
-and only the detection heads are trained from scratch. Pass ``--unfreeze-clip``
-for end-to-end fine-tuning (backbone at ``--clip-lr``, heads at ``--lr``).
-Instance masks are converted to boxes as targets (see ``data.py``).
-
-Example (2 GPUs available: pick a free one with --gpu):
-
-    python -m src.train.train \
-        --ckpt /data/susanket/vlm/reasoning-finetune/lightning_logs/version_0/checkpoints/last.ckpt \
-        --parquet-dir /data/susanket/vlm/datav0 \
-        --masks-dir /data/susanket/vlm/datav0/masks \
-        --out-dir /data/susanket/ovod/runs/owlvit_eo \
-        --batch-size 128 --steps 5000 --workers 8 --gpu 2
-
-Multi-GPU (DDP via torchrun; effective batch = --batch-size x #GPUs, data sharded per rank):
-
-    torchrun --nproc_per_node=2 --master_port=29511 -m src.train.train \
-        --batch-size 64 --steps 5000 --workers 8 \
-        --out-dir /data/susanket/ovod/runs/owlvit_eo
-
-    # restrict to specific GPUs:
-    CUDA_VISIBLE_DEVICES=1,2 torchrun --nproc_per_node=2 --master_port=29511 -m src.train.train ...
-"""
-from __future__ import annotations
-
+"""Train the segmenter.  Single GPU:  python train.py --model-id DIR --train-manifest t.jsonl ...
+Multi GPU:  torchrun --nproc_per_node=4 train.py ...   (--batch-size is per GPU)"""
 import argparse
-import glob
+import contextlib
 import json
 import math
 import os
 import random
+import signal
 import time
-
-import numpy as np
+from datetime import timedelta
+from glob import glob
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-# NOTE: import order matters — the open-vlm model module pins CUDA_VISIBLE_DEVICES
-# via setdefault at import time, so the GPU must be chosen BEFORE importing it.
+try:
+    from .data import KeywordMaskDataset, clean, collate
+    from .loss import compute_loss
+    from .model import OVSegmenter, TextCache, predict
+except ImportError:
+    from data import KeywordMaskDataset, clean, collate
+    from loss import compute_loss
+    from model import OVSegmenter, TextCache, predict
 
 
-def parse_args():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--ckpt", default="/data/susanket/vlm/reasoning-finetune/lightning_logs/version_0/checkpoints/last.ckpt",
-                   help="open-vlm Lightning checkpoint (frozen CLIP ViT-B/32 backbone; --backbone-kind openvlm only)")
-    p.add_argument("--open-vlm-repo", default=os.environ.get("OPEN_VLM_REPO", "/home/susanket/open-vlm"))
-    p.add_argument("--backbone-kind", choices=["hf", "openvlm"], default="hf",
-                   help="hf: Hugging Face CLIPModel (ViT-L/14) via src.train.backbone.load_hf_clip; "
-                        "openvlm: legacy open-vlm ViT-B/32 Lightning checkpoint (--ckpt)")
-    p.add_argument("--model-id", default="/data/susanket/vlm/checkpoints/Pretrained",
-                   help="HF model id or local directory for --backbone-kind hf")
-    p.add_argument("--image-size", type=int, default=448,
-                   help="square model input (448 = 32x32 tokens with patch 14; 224 = 16x16)")
-    p.add_argument("--negatives", type=int, default=32,
-                   help="absent-category query negatives added to each batch's bank "
-                        "(hard-negative mining by co-occurrence + frequency; 0 = off)")
-    p.add_argument("--balance-alpha", type=float, default=0.5,
-                   help="class-balanced sampling exponent (0 = uniform shuffle; see ObjDetAugDataset)")
-    p.add_argument("--balance-cap", type=float, default=10.0,
-                   help="clip bound for balanced-sampling weights (x median)")
-    p.add_argument("--split-at", type=int, default=1024,
-                   help="images with more than this many boxes are split into quadrant sub-crops; "
-                        "None/0 = never split")
-    p.add_argument("--no-augment", action="store_true",
-                   help="disable flip/90-degree-rotation augmentation (obj-det-aug only)")
-    p.add_argument("--parquet-dir", default="/data/susanket/vlm/datav0")
-    p.add_argument("--masks-dir", default="/data/susanket/vlm/datav0/masks")
-    p.add_argument("--train-blocks", nargs="*", default=None,
-                   help="parquet block stems to train on (default: all with a mask dir, minus val)")
-    p.add_argument("--val-block", default="block_06", help="block held out of training")
-    p.add_argument("--objdet-aug", default=None,
-                   help="obj-det-aug dataset root (meta/*.jsonl + images/); if set, train on it instead of the parquet blocks")
-    p.add_argument("--epochs", type=float, default=None,
-                   help="with --objdet-aug: train N epochs (steps = N * samples / (batch x GPUs))")
-    p.add_argument("--max-coverage", type=float, default=0.90,
-                   help="drop mask layers covering more than this fraction of the image (1.0 = off; default 0.9)")
-    p.add_argument("--no-stoplist", action="store_true",
-                   help="keep generic scene-level names (landscape, terrain, ...) as queries")
-    p.add_argument("--resume-step", type=int, default=None,
-                   help="override the step stored in --resume (for cross-world-size resume, "
-                        "e.g. a 2-GPU DDP checkpoint resumed on 1 GPU: map by images seen, "
-                        "start_step_ddp * world_size_ddp / world_size_new)")
-    p.add_argument("--resume", default=None,
-                   help="checkpoint (model-*.pt) to resume from: loads weights, continues the "
-                        "step counter, LR schedule, and data position (optimizer is rebuilt fresh)")
-    p.add_argument("--out-dir", default="/data/susanket/ovod/runs/owlvit_eo")
-    p.add_argument("--batch-size", type=int, default=128)
-    p.add_argument("--steps", type=int, default=5000)
-    p.add_argument("--lr", type=float, default=1e-4, help="LR for the detection heads")
-    p.add_argument("--unfreeze-clip", action="store_true",
-                   help="end-to-end: also fine-tune the CLIP backbone (heads use --lr, backbone uses --clip-lr)")
-    p.add_argument("--clip-lr", type=float, default=1e-5, help="backbone LR when --unfreeze-clip")
-    p.add_argument("--min-lr", type=float, default=1e-6)
-    p.add_argument("--warmup", type=int, default=200)
-    p.add_argument("--weight-decay", type=float, default=0.01)
-    p.add_argument("--grad-clip", type=float, default=5.0)
-    p.add_argument("--workers", type=int, default=8)
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--gpu", type=int, default=2, help="single-GPU mode; ignored under torchrun (use CUDA_VISIBLE_DEVICES)")
-    p.add_argument("--log-every", type=int, default=20)
-    p.add_argument("--save-every", type=int, default=1000)
-    return p.parse_args()
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    a = p.add_argument
+    a("--model-id", required=True, help="Hugging Face CLIP ViT-L/14 directory (or hub id)")
+    a("--out-dir", required=True)
+    for split in ("train", "val"):
+        a(f"--{split}-manifest")
+        a(f"--{split}-parquet", nargs="+", help="parquet files or globs")
+    a("--masks-dir", help="mask root for parquet input")
+    a("--holdout", help="text file of keywords never trained on (reported as unseen)")
+    a("--vocab", help="text file of extra keywords to draw negatives from")
+    a("--split-instances", action="store_true", help="connected components -> instances")
+    a("--template", default="a satellite image of {}")
+    a("--layers", type=int, nargs="+", default=[6, 12, 18, 24])
+    a("--dim", type=int, default=256)
+    a("--image-size", type=int, default=448)
+    a("--mask-size", type=int, default=112)
+    a("--unfreeze-backbone", action="store_true")
+    a("--unfreeze-text", action="store_true", help="train the text tower too (disables TextCache)")
+    a("--conv-stem", action="store_true", help="high-res conv stem on RGB, added into the pixel field")
+    a("--steps", type=int, default=40000)
+    a("--warmup", type=int, default=1000)
+    a("--batch-size", type=int, default=8)
+    a("--accum", type=int, default=1)
+    a("--lr", type=float, default=1e-4)
+    a("--backbone-lr", type=float, default=2e-6)
+    a("--weight-decay", type=float, default=0.05)
+    a("--clip-grad", type=float, default=1.0)
+    a("--num-neg", type=int, default=100)
+    a("--max-instances", type=int, default=100)
+    a("--workers", type=int, default=4)
+    a("--amp", choices=["auto", "bf16", "fp16", "none"], default="auto")
+    a("--log-every", type=int, default=20)
+    a("--val-every", type=int, default=1000)
+    a("--val-samples", type=int, default=500)
+    a("--save-every", type=int, default=500)
+    a("--resume", help="checkpoint, e.g. out/last.pt")
+    a("--warm-start", help="load only model weights from this checkpoint (fresh optimizer/schedule); "
+                           "use to fine-tune a frozen-backbone run with the backbone/text unfrozen")
+    a("--seed", type=int, default=0)
+    args = p.parse_args(argv)
+    if args.steps < 1 or args.accum < 1 or args.batch_size < 1:
+        p.error("steps, accum and batch-size must be positive")
+    return args
 
 
-def discover_blocks(args):
-    """Parquet files to train on (top-level block_XX.parquet with a mask dir, minus val)."""
-    files = sorted(glob.glob(os.path.join(args.parquet_dir, "block_*.parquet")))
-    keep = []
-    for f in files:
-        stem = os.path.splitext(os.path.basename(f))[0]
-        if stem == args.val_block:
-            continue
-        if args.train_blocks and stem not in args.train_blocks:
-            continue
-        if not os.path.isdir(os.path.join(args.masks_dir, stem)):
-            continue  # no masks for this block -> unusable for detection training
-        keep.append(f)
-    if not keep:
-        raise FileNotFoundError("no train blocks found (check --parquet-dir / --masks-dir / --val-block)")
-    return keep
-
-
-def sample_negatives(rng, categories, cat_freq, cooc, present_names, n_neg):
-    """Hard-negative query strings absent from this batch (point 2).
-
-    Candidates are scored by (a) co-occurrence with the batch's present
-    categories — categories that often appear *alongside* what is present are
-    the confusable ones a grounder must reject — and (b) global frequency
-    (common categories are the other hard negatives). Sampled without
-    replacement with probability proportional to
-    ``(1 + cooc_score) * freq**0.25``. Returns names, possibly fewer than
-    ``n_neg`` if the vocabulary is exhausted.
-    """
-    if n_neg <= 0:
+def read_words(path):
+    if not path:
         return []
-    present = set(present_names)
-    absent = [i for i, c in enumerate(categories) if c not in present]
-    if not absent:
-        return []
-    n_neg = min(n_neg, len(absent))
-    if cooc is not None:
-        p_idx = [categories.index(c) for c in present]
-        score = np.asarray([float(cooc[i, p_idx].sum()) for i in absent]) + 1.0
-    else:
-        score = np.ones(len(absent), dtype=np.float64)
-    w = score * np.power(np.maximum(cat_freq[absent], 1.0), 0.25)
-    w = w / w.sum()
-    chosen = []
-    remaining = list(range(len(absent)))
-    for _ in range(n_neg):
-        r = rng.random() * float(w[remaining].sum())
-        acc, pick = 0.0, remaining[-1]
-        for j in remaining:
-            acc += float(w[j])
-            if r <= acc:
-                pick = j
-                break
-        chosen.append(categories[absent[pick]])
-        w[pick] = 0.0
-        remaining.remove(pick)
-    return chosen
+    with open(path) as f:
+        return [clean(l) for l in f if l.strip()]
 
 
-def to_device(batch: dict, device: torch.device) -> dict:
-    """Move tensors to `device`, including lists of tensors (gt_boxes / gt_qidx)."""
-    out = {}
-    for k, v in batch.items():
-        if torch.is_tensor(v):
-            out[k] = v.to(device, non_blocking=True)
-        elif isinstance(v, list) and v and torch.is_tensor(v[0]):
-            out[k] = [x.to(device, non_blocking=True) for x in v]
-        else:
-            out[k] = v
-    return out
+def expand(patterns):
+    if not patterns:
+        return None
+    files = sorted({f for pat in patterns for f in glob(pat)})
+    if not files:
+        raise FileNotFoundError(f"no files match {patterns}")
+    return files
 
 
-def main():
-    args = parse_args()
-    torch.manual_seed(args.seed)
+def build_model(cfg):
+    from transformers import CLIPModel
+    clip = CLIPModel.from_pretrained(cfg["model_id"])
+    return OVSegmenter(clip, cfg["layers"], cfg["dim"], cfg["mask_size"], not cfg["unfreeze_backbone"],
+                       conv_stem=cfg.get("conv_stem", False), unfreeze_text=cfg.get("unfreeze_text", False))
 
-    # --- distributed (torchrun) or single-GPU --------------------------------
-    # Under torchrun each rank takes LOCAL_RANK; all ranks must see all
-    # (user-selected) GPUs BEFORE the backbone module is imported, because
-    # open-vlm's model.py pins CUDA_VISIBLE_DEVICES via setdefault at import.
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    distributed = world_size > 1 and "LOCAL_RANK" in os.environ
-    if distributed:
-        local_rank = int(os.environ["LOCAL_RANK"])
-        os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3")
-        dist.init_process_group(backend="nccl", device_id=torch.device(f"cuda:{local_rank}"))
-        torch.cuda.set_device(local_rank)
-    else:
-        local_rank, world_size = 0, 1
-        os.environ.setdefault("CUDA_VISIBLE_DEVICES", str(args.gpu))
-    is_main = local_rank == 0
 
+def build_tokenizer(model_id):
     from transformers import AutoTokenizer
-    from src.train.backbone import load_frozen_clip, load_hf_clip
-    from src.train.owlvit import OwlViTDetector, count_trainable
-    from src.train.data import EoMaskDataset
+    return AutoTokenizer.from_pretrained(model_id)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    if args.objdet_aug:
-        from src.train.objdet_aug import ObjDetAugDataset
-        ds = ObjDetAugDataset(args.objdet_aug, split="train", image_size=args.image_size,
-                              seed=args.seed, augment=not args.no_augment,
-                              balance_alpha=args.balance_alpha, balance_cap=args.balance_cap,
-                              split_at=(args.split_at or None), max_boxes=None)
-    else:
-        files = discover_blocks(args)
-        ds = EoMaskDataset(files, args.masks_dir, image_size=args.image_size, seed=args.seed,
-                           max_coverage=(args.max_coverage if args.max_coverage < 1.0 else None),
-                           exclude_names=() if args.no_stoplist else None)
-    ds.rank, ds.world_size = local_rank, world_size   # DDP data sharding (inherited by forked workers)
+def trainable_state(model):
+    return {n: p.detach().cpu() for n, p in model.named_parameters() if p.requires_grad}
 
-    if args.backbone_kind == "hf":
-        clip = load_hf_clip(args.model_id, freeze=not args.unfreeze_clip)
-        embed_dim, patch_size = clip.embed_dim, clip.patch_size
-        tokenizer_name = "openai/clip-vit-large-patch14"
-        backbone_desc = f"HF CLIPModel {args.model_id} (embed {embed_dim}, patch {patch_size})"
-    else:
-        clip = load_frozen_clip(args.ckpt, repo=args.open_vlm_repo, freeze=not args.unfreeze_clip)
-        embed_dim, patch_size = 512, 32
-        tokenizer_name = "openai/clip-vit-base-patch16"
-        backbone_desc = f"open-vlm ViT-B/32 {args.ckpt} (embed 512, patch 32)"
 
-    if is_main:
-        print(f"GPUs         : {world_size} (DDP)" if distributed else f"GPU          : {os.environ.get('CUDA_VISIBLE_DEVICES')}")
-        if distributed:
-            print(f"note         : --batch-size is PER-GPU; effective batch = {args.batch_size * world_size}")
-        if args.objdet_aug:
-            print(f"data         : obj-det-aug | {ds.n} train samples | {len(ds.categories)} categories "
-                  f"| image {args.image_size}px | augment={not args.no_augment} "
-                  f"| balance alpha={args.balance_alpha} cap={args.balance_cap} "
-                  f"| negatives/batch={args.negatives} | split_at={args.split_at}")
-            if args.epochs is not None:
-                args.steps = int(round(args.epochs * ds.n / (args.batch_size * world_size)))
-                print(f"plan         : {args.epochs} epochs -> {args.steps} steps @ batch {args.batch_size} x {world_size} GPU(s)")
-            elif args.steps is not None:
-                pass
-            else:
-                args.steps = 5000
-                print(f"plan         : no --epochs given; defaulting to {args.steps} steps")
-        else:
-            print(f"train blocks : {[os.path.basename(f) for f in files]}")
-            print(f"val block    : {args.val_block}")
-            print(f"filters      : max-coverage={ds.max_coverage if ds.max_coverage is not None else 'off'} | "
-                  f"stoplist={'off' if args.no_stoplist else f'{len(ds.exclude_names)} generic names'}")
-        print(f"backbone     : {backbone_desc} | input {args.image_size}px -> {(args.image_size // patch_size) ** 2} tokens")
+def load_trainable(model, state):
+    """Name-based copy: load every checkpointed tensor the model also has trainable.
+    Params present in one but not the other are left at their init (e.g. a new conv stem,
+    or text params from a checkpoint trained with --unfreeze-text loaded into a frozen model)."""
+    params = {n: p for n, p in model.named_parameters() if p.requires_grad}
+    all_names = {n for n, _ in model.named_parameters()}
+    missing_in_ckpt = set(params) - set(state)
+    extra_in_ckpt = set(state) - set(params)
+    structural = {n for n in extra_in_ckpt if n not in all_names}
+    if structural:
+        raise RuntimeError(f"checkpoint has {len(structural)} params the model doesn't contain, "
+                           f"e.g. {sorted(structural)[:5]}")
+    if extra_in_ckpt:  # e.g. text params from an --unfreeze-text run loaded into a frozen model
+        print(f"[load_trainable] ignoring {len(extra_in_ckpt)} checkpoint params that are frozen "
+              f"in this model, e.g. {sorted(extra_in_ckpt)[:5]}", flush=True)
+    if missing_in_ckpt:
+        print(f"[load_trainable] {len(missing_in_ckpt)} model params not in checkpoint, "
+              f"kept at init, e.g. {sorted(missing_in_ckpt)[:5]}", flush=True)
+    with torch.no_grad():
+        for n, p in params.items():
+            if n in state:
+                p.copy_(state[n])
 
-    model = OwlViTDetector(clip, embed_dim=embed_dim, freeze_clip=not args.unfreeze_clip).to(device)
-    n_train = count_trainable(model)
-    n_frozen = sum(p.numel() for p in clip.parameters() if not p.requires_grad)
-    n_clip_train = sum(p.numel() for p in clip.parameters() if p.requires_grad)
-    if is_main:
-        print(f"mode         : {f'END-TO-END (backbone @ lr {args.clip_lr:.0e})' if args.unfreeze_clip else 'frozen backbone, heads only'}")
-        print(f"trainable    : {n_train/1e6:.2f}M params (heads" + (f" + CLIP {n_clip_train/1e6:.1f}M" if args.unfreeze_clip else "") + ")")
-        if not args.unfreeze_clip:
-            print(f"frozen       : {n_frozen/1e6:.1f}M params ({backbone_desc})")
 
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+def atomic_save(obj, path):
+    torch.save(obj, path + ".tmp")
+    os.replace(path + ".tmp", path)
 
-    neg_rng = random.Random(args.seed)
-    all_categories = list(getattr(ds, "categories", []))
-    cat_freq = getattr(ds, "cat_freq", None)
-    cooc = getattr(ds, "cooc", None)
 
-    def collate(batch):
-        images = torch.stack([b["image"] for b in batch])
-        present = {q for b in batch for q in b["queries"]}
-        # point 2: add hard negatives (absent categories) so the class CE learns
-        # "not this object" instead of only "present vs background". With no
-        # category stats (parquet path) fall back to present-only banks.
-        if all_categories and cat_freq is not None and args.negatives > 0:
-            negs = sample_negatives(neg_rng, all_categories, cat_freq, cooc,
-                                    sorted(present), args.negatives)
-        else:
-            negs = []
-        bank = sorted(present | set(negs))
-        q2i = {q: i for i, q in enumerate(bank)}
-        gt_boxes = [b["boxes"] for b in batch]
-        gt_qidx = [torch.tensor([q2i[q] for q in b["queries"]], dtype=torch.long) for b in batch]
-        enc = tokenizer(bank, padding=True, truncation=True, max_length=77, return_tensors="pt")
-        return dict(images=images, gt_boxes=gt_boxes, gt_qidx=gt_qidx,
-                    bank_ids=enc["input_ids"], bank_mask=enc["attention_mask"])
+MAX_DET_PER_QUERY = 300        # cap detections considered per query during val (see evaluate)
 
-    loader = DataLoader(ds, batch_size=args.batch_size, num_workers=args.workers,
-                        collate_fn=collate, pin_memory=True)
-    model.train()
 
-    head_params, clip_params = [], []
-    for n, p in model.named_parameters():
-        if not p.requires_grad:
+@torch.no_grad()
+def evaluate(model, loader, text, pool, holdout, device, autocast, max_samples, seed=0):
+    """Mask AP50. Each image is queried with its own keywords plus sampled absent ones."""
+    model.eval()
+    rng = random.Random(seed)
+    dets, npos, seen_images = {}, {}, 0
+    for batch in loader:
+        with autocast():
+            out = model(batch["image"].to(device))
+        for i, (gt, words, present) in enumerate(zip(batch["masks"], batch["keywords"], batch["present"])):
+            if seen_images >= max_samples:
+                break
+            seen_images += 1
+            negatives = sorted(set(pool) - set(present))
+            queries = sorted(set(words)) + rng.sample(negatives, min(30, len(negatives)))
+            masks, scores, cls = predict(out, i, text(queries), score_thresh=0.01)
+            masks, gt = masks.cpu().flatten(1).float(), (gt > 0.5).flatten(1).float()
+            for k, word in enumerate(queries):
+                gidx = [j for j, w in enumerate(words) if w == word and gt[j].any()]
+                npos[word] = npos.get(word, 0) + len(gidx)
+                used = set()
+                # cap + vectorize: as the model gets confident, predict() returns many more
+                # masks at score_thresh=0.01; the old per-(det, gt) full-mask product made
+                # val O(dets*gt) and hung at 175k. One matmul per query + a top-N cap keeps
+                # it bounded (AP50 semantics unchanged for IoU>=0.5 matches).
+                idx = (cls.cpu() == k).nonzero().flatten()[:MAX_DET_PER_QUERY]
+                iou_rows = []
+                if idx.numel() and gidx:
+                    gj = torch.tensor(gidx)
+                    inter = masks[idx] @ gt[gj].t()                       # (d, g)
+                    iou = inter / (masks[idx].sum(1)[:, None] + gt[gj].sum(1)[None, :]
+                                   - inter).clamp(min=1)
+                    iou_rows = iou.tolist()
+                for a, d in enumerate(idx.tolist()):
+                    best, match = 0.5, None
+                    if iou_rows:
+                        row = iou_rows[a]
+                        for jj, j in enumerate(gidx):
+                            if j not in used and row[jj] >= best:
+                                best, match = row[jj], j
+                    if match is not None:
+                        used.add(match)
+                    dets.setdefault(word, []).append((float(scores[d]), match is not None))
+        if seen_images >= max_samples:
+            break
+    ap = {}
+    for word, n in npos.items():
+        if not n:
             continue
-        (clip_params if n.startswith("clip.") else head_params).append(p)
-    param_groups = [dict(params=head_params, lr=args.lr)]
-    if clip_params:
-        param_groups.append(dict(params=clip_params, lr=args.clip_lr))
-    opt = torch.optim.AdamW(param_groups, weight_decay=args.weight_decay, betas=(0.9, 0.999))
+        hits = torch.tensor([t for _, t in sorted(dets.get(word, []), reverse=True)], dtype=torch.float64)
+        if not len(hits):
+            ap[word] = 0.0
+            continue
+        tp = hits.cumsum(0)
+        precision = tp / torch.arange(1, len(hits) + 1)
+        precision = precision.flip(0).cummax(0).values.flip(0)
+        ap[word] = float((precision * hits).sum() / n)
+    mean = lambda xs: sum(xs) / len(xs) if xs else None
+    return dict(ap50=mean(list(ap.values())),
+                ap50_seen=mean([v for w, v in ap.items() if w not in holdout]),
+                ap50_unseen=mean([v for w, v in ap.items() if w in holdout]),
+                images=seen_images, classes=len(ap))
 
-    if distributed:
-        # wrap AFTER building the optimizer (same parameter objects); DDP only
-        # syncs grads for requires_grad params, so the frozen backbone is untouched.
-        # Every param group (clip image+text towers, class_head, box_head, no_obj,
-        # logit_scale/shift) receives a gradient on every batch — obj-det-aug has
-        # >=1 box per sample, so the box loss always touches box_head. We therefore
-        # do NOT need find_unused_parameters; leaving it True makes DDP derive the
-        # reduction order from the (data-dependent) autograd graph, which desyncs
-        # the two ranks' NCCL allreduce sequences and deadlocks the first step
-        # after a resume. A fixed bucket order is what we want.
-        model = torch.nn.parallel.DistributedDataParallel(
-            model, device_ids=[local_rank], find_unused_parameters=False)
 
-    def lr_lambda(step):
-        if step < args.warmup:
-            return (step + 1) / max(1, args.warmup)
-        prog = (step - args.warmup) / max(1, args.steps - args.warmup)
-        return args.min_lr / args.lr + 0.5 * (1 - args.min_lr / args.lr) * (1 + math.cos(math.pi * prog))
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
-
-    # --- optional resume from a saved checkpoint --------------------------------
-    start_step = 0
-    if args.resume:
-        ck = torch.load(args.resume, map_location="cpu", weights_only=True)
-        state = ck["state"]
-        # DDP wraps the model, but we load into the underlying module.
-        base = model.module if distributed else model
-        # Warm-start across architectures: `load_state_dict(strict=False)` still
-        # raises on a SHAPE mismatch (it only tolerates missing/unexpected keys),
-        # so drop checkpoint tensors whose shape differs from the current model
-        # (e.g. a 512->6 box projection loaded into a 512->5 head). The shared
-        # layers (e.g. the box_head hidden MLPs, backbone, class_head) load as-is.
-        cur = base.state_dict()
-        skipped = [k for k in state if k not in cur or cur[k].shape != state[k].shape]
-        state = {k: v for k, v in state.items() if k not in skipped}
-        base.load_state_dict(state, strict=False)
-        if is_main and skipped:
-            print(f"resume       : warm-start; skipped {len(skipped)} shape-mismatched "
-                  f"tensor(s): {skipped}")
-        start_step = int(ck.get("step", 0))
-        if args.resume_step is not None and args.resume_step != start_step:
-            if is_main:
-                print(f"resume       : {args.resume} (stored step {start_step}) "
-                      f"-> overriding to step {args.resume_step} (cross-world-size mapping)")
-            start_step = args.resume_step
-        else:
-            if is_main:
-                print(f"resume       : {args.resume} (step {start_step}/{args.steps})")
-            cfg = ck.get("config", {})
-            if cfg.get("unfreeze_clip") is not None and bool(cfg["unfreeze_clip"]) != args.unfreeze_clip:
-                print(f"warning      : checkpoint unfreeze_clip={cfg['unfreeze_clip']} != current {args.unfreeze_clip}")
-            if args.steps <= start_step:
-                raise SystemExit(f"checkpoint is at step {start_step}; nothing left to do (args.steps={args.steps})")
-        # Fast-forward the LR schedule to the saved step (pure function of step, no state).
-        for _ in range(start_step):
-            sched.step()
-        if is_main:
-            print(f"resume       : LR fast-forwarded to step {start_step} -> head lr {opt.param_groups[0]['lr']:.2e}")
-
+def main(argv=None):
+    args = parse_args(argv)
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    rank = int(os.environ.get("RANK", 0))
+    local = int(os.environ.get("LOCAL_RANK", 0))
+    cuda = torch.cuda.is_available()
+    device = torch.device(f"cuda:{local}" if cuda else "cpu")
+    if cuda:
+        torch.cuda.set_device(device)
+    if world > 1:
+        dist.init_process_group("nccl" if cuda else "gloo", timeout=timedelta(hours=2))
+    main_rank = rank == 0
+    random.seed(args.seed + rank)
+    torch.manual_seed(args.seed)  # identical weight init on all ranks
     os.makedirs(args.out_dir, exist_ok=True)
-    log_path = os.path.join(args.out_dir, "train.jsonl")
 
-    it = iter(loader)
-    if start_step:
-        # Replay the exact data consumption of the interrupted run (same next()/
-        # StopIteration logic as the main loop below) so the shuffle position is
-        # identical. ~start_step batches of loading, a couple of minutes at most.
-        t_skip = time.time()
-        for _ in range(start_step):
-            try:
-                next(it)
-            except StopIteration:
-                ds.epoch += 1
-                it = iter(loader)
-                next(it)
-        if is_main:
-            print(f"resume       : data replayed to epoch {ds.epoch} "
-                  f"({start_step} batches in {time.time()-t_skip:.0f}s)", flush=True)
-        # Both ranks must reach the same point before the first training step.
-        # Replay is ~start_step single-threaded next() calls, so a small CPU
-        # skew lets one rank enter the first backward (NCCL allreduce) while the
-        # other is still replaying — the allreduce then has no partner and the
-        # group deadlocks. A barrier removes the skew.
-        if distributed:
-            print(f"[rank {local_rank}] replay done, waiting at barrier", flush=True)
-            dist.barrier()
-            print(f"[rank {local_rank}] barrier passed, entering training loop", flush=True)
-    t0 = time.time()
-    n_samples = 0
-    for step in range(start_step + 1, args.steps + 1):
-        try:
-            batch = next(it)
-        except StopIteration:
-            ds.epoch += 1
-            it = iter(loader)
-            batch = next(it)
+    def all_reduce(value, op=dist.ReduceOp.SUM):
+        if world == 1:
+            return float(value)
+        t = torch.tensor(float(value), device=device)
+        dist.all_reduce(t, op=op)
+        return t.item()
 
-        batch = to_device(batch, device)
-        if distributed and step == start_step + 1:
-            g_per_img = [int(b.shape[0]) for b in batch["gt_boxes"]]
-            print(f"[rank {local_rank}] step {step} pre-forward: n_img={len(g_per_img)} "
-                  f"total_gt={sum(g_per_img)} G[:8]={g_per_img[:8]}", flush=True)
+    ckpt = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
+    cfg = {k: getattr(args, k) for k in
+           ("model_id", "layers", "dim", "image_size", "mask_size", "unfreeze_backbone",
+            "unfreeze_text", "conv_stem", "template")}
+    if ckpt:
+        changed = {k for k in cfg if k != "model_id" and cfg[k] != ckpt["config"].get(k)}
+        if changed:
+            # allowed for warm starts (e.g. night ckpt -> unfrozen run); load_trainable still
+            # raises on real structural mismatches
+            print(f"[resume] config differs from checkpoint in {sorted(changed)} (warm start?)", flush=True)
+
+    holdout = set(read_words(args.holdout))
+    model = build_model(cfg).to(device)
+    if ckpt:
+        load_trainable(model, ckpt["model"])
+    if args.warm_start:
+        wckpt = torch.load(args.warm_start, map_location="cpu", weights_only=True)
+        load_trainable(model, wckpt["model"])
+        del wckpt
+    text = TextCache(model, build_tokenizer(args.model_id), args.template, device,
+                     cache=not args.unfreeze_text)
+
+    start = ckpt["step"] if ckpt else 0
+    common = dict(masks_dir=args.masks_dir, image_size=args.image_size, mask_size=args.mask_size,
+                  max_instances=args.max_instances, split_instances=args.split_instances)
+    train_set = KeywordMaskDataset(args.train_manifest, expand(args.train_parquet), rank=rank,
+                                   world=world, seed=args.seed + start, exclude=holdout, **common)
+    loader = DataLoader(train_set, args.batch_size, num_workers=args.workers, collate_fn=collate,
+                        pin_memory=cuda, persistent_workers=args.workers > 0)
+    val_loader = None
+    if args.val_manifest or args.val_parquet:
+        if args.val_parquet and set(expand(args.val_parquet)) & set(expand(args.train_parquet) or []):
+            raise ValueError("train and val parquet files overlap")
+        val_set = KeywordMaskDataset(args.val_manifest, expand(args.val_parquet), train=False, **common)
+        val_loader = DataLoader(val_set, args.batch_size, num_workers=min(args.workers, 2),
+                                collate_fn=collate)
+
+    head, head_nd, back, back_nd = [], [], [], []
+    for n, p in model.named_parameters():
+        if p.requires_grad:
+            lists = (back, back_nd) if n.startswith("clip.") else (head, head_nd)
+            lists[p.ndim < 2].append(p)
+    groups = [dict(params=ps, lr=lr, weight_decay=wd) for ps, lr, wd in (
+        (head, args.lr, args.weight_decay), (head_nd, args.lr, 0.0),
+        (back, args.backbone_lr, args.weight_decay), (back_nd, args.backbone_lr, 0.0)) if ps]
+    params = [p for g in groups for p in g["params"]]
+    opt = torch.optim.AdamW(groups)
+
+    def lr_at(step):
+        if step < args.warmup:
+            return (step + 1) / args.warmup
+        t = min(1.0, (step - args.warmup) / max(1, args.steps - args.warmup))
+        return 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * t))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
+    amp = args.amp
+    if amp == "auto":
+        amp = "none" if not cuda else ("bf16" if torch.cuda.is_bf16_supported() else "fp16")
+    scaler = torch.amp.GradScaler("cuda", enabled=cuda and amp == "fp16")
+
+    def autocast():
+        if amp == "none":
+            return contextlib.nullcontext()
+        return torch.autocast(device.type, dtype=torch.bfloat16 if amp == "bf16" else torch.float16)
+
+    bank = dict.fromkeys(read_words(args.vocab))
+    best = -1.0
+    if ckpt:
+        opt.load_state_dict(ckpt["optimizer"])
+        sched.load_state_dict(ckpt["scheduler"])
+        scaler.load_state_dict(ckpt["scaler"])
+        bank.update(dict.fromkeys(ckpt["bank"]))
+        best = ckpt["best"]
+    for w in holdout:
+        bank.pop(w, None)
+
+    net = model
+    if world > 1:
+        net = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local] if cuda else None)
+
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+
+    def save(step, name="last.pt"):
+        if main_rank:
+            atomic_save(dict(model=trainable_state(model), optimizer=opt.state_dict(),
+                             scheduler=sched.state_dict(), scaler=scaler.state_dict(), step=step,
+                             config=cfg, bank=list(bank), best=best),
+                        os.path.join(args.out_dir, name))
+
+    def log(record):
+        if main_rank:
+            print(json.dumps(record), flush=True)
+            with open(os.path.join(args.out_dir, "log.jsonl"), "a") as f:
+                f.write(json.dumps(record) + "\n")
+
+    batches = iter(loader)
+    neg_rng = random.Random(args.seed + 17 * rank + start)
+    skipped, t0 = 0, time.time()
+    model.train()
+    for step in range(start, args.steps):
         opt.zero_grad(set_to_none=True)
-        # bf16 mixed precision (params stay fp32; no GradScaler needed for
-        # bf16). The frozen ViT-L tower dominates compute at 448px, so this
-        # is the main speed lever; heads train in the same autocast context.
-        with torch.autocast("cuda", dtype=torch.bfloat16,
-                            enabled=(device.type == "cuda")):
-            loss, stats = model(batch["images"], batch["gt_boxes"], batch["gt_qidx"],
-                                batch["bank_ids"], batch["bank_mask"])
-        if distributed and step == start_step + 1:
-            print(f"[rank {local_rank}] step {step} post-forward: loss={stats['loss']:.4f} "
-                  f"matched={stats['matched']}", flush=True)
-        loss.backward()
-        if distributed and step == start_step + 1:
-            print(f"[rank {local_rank}] step {step} post-backward: OK", flush=True)
-            base = model.module if distributed else model
-            unused = [n for n, p in base.named_parameters()
-                      if p.requires_grad and p.grad is None]
-            if unused:
-                print(f"[rank {local_rank}] step {step} UNUSED ({len(unused)}): "
-                      f"{unused[:12]}{' ...' if len(unused) > 12 else ''}", flush=True)
-            else:
-                print(f"[rank {local_rank}] step {step} all params used", flush=True)
-        if args.grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(head_params + clip_params, args.grad_clip)
-        opt.step()
-        sched.step()
-        n_samples += batch["images"].shape[0]
+        totals = {}
+        for micro in range(args.accum):
+            batch = next(batches)
+            positives = list(dict.fromkeys(w for ws in batch["keywords"] for w in ws))
+            pool = [w for w in bank if w not in set(positives)]
+            vocab = positives + neg_rng.sample(pool, min(args.num_neg, len(pool)))
+            bank.update(dict.fromkeys(positives))
+            valid = torch.tensor([[w in set(k) or w not in set(p) for w in vocab]
+                                  for k, p in zip(batch["keywords"], batch["present"])], device=device)
+            index = {w: i for i, w in enumerate(vocab)}
+            targets = [(m.to(device), torch.tensor([index[w] for w in k], dtype=torch.long, device=device))
+                       for m, k in zip(batch["masks"], batch["keywords"])]
+            num_pos = max(1.0, all_reduce(sum(len(m) for m in batch["masks"])) / world)
+            sync = micro == args.accum - 1 or world == 1
+            with contextlib.nullcontext() if sync else net.no_sync():
+                text_emb = text(vocab)
+                with autocast():
+                    out = net(batch["image"].to(device, non_blocking=True))
+                loss, stats = compute_loss(out, targets, text_emb, valid, num_pos)
+                scaler.scale(loss / args.accum).backward()
+            stats["loss"] = float(loss.detach())
+            for k, v in stats.items():
+                totals[k] = totals.get(k, 0.0) + v / args.accum
 
-        if is_main and (step % args.log_every == 0 or step == 1):
-            sps = n_samples / max(1e-9, time.time() - t0)
-            head_lr = opt.param_groups[0]["lr"]
-            clip_lr_now = opt.param_groups[1]["lr"] if len(opt.param_groups) > 1 else None
-            msg = (f"step {step:>6}/{args.steps} | loss {stats['loss']:.4f} "
-                   f"(cls {stats['cls']:.4f}, box {stats['box']:.4f}) | "
-                   f"matched {stats['matched']}/{batch['images'].shape[0]*(args.image_size // patch_size) ** 2} "
-                   f"meanIoU {stats['mean_match_iou']:.3f} | lr {head_lr:.2e}"
-                   + (f", clip {clip_lr_now:.2e}" if clip_lr_now is not None else "")
-                   + f" | {sps:.1f} img/s")
-            print(msg, flush=True)
-            with open(log_path, "a") as f:
-                f.write(json.dumps(dict(step=step, **stats, lr=head_lr,
-                                        clip_lr=clip_lr_now,
-                                        samples=n_samples, msg=msg)) + "\n")
+        scaler.unscale_(opt)
+        gnorm = torch.nn.utils.clip_grad_norm_(params, args.clip_grad)
+        # gradients are synchronised, so every rank takes the same branch
+        if torch.isfinite(gnorm):
+            scaler.step(opt)
+            sched.step()  # only advance the LR schedule on steps that actually updated
+            skipped = 0
+        else:
+            skipped += 1
+            if skipped >= 20:
+                raise RuntimeError("20 non-finite gradient steps in a row; stopping")
+        scaler.update()
+        done = step + 1
 
-        if is_main and ((args.save_every and step % args.save_every == 0) or step == args.steps):
-            if args.unfreeze_clip:
-                # full model: fine-tuned backbone + heads (eval.py loads it with strict=False)
-                state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-                name = f"model-{step}.pt"
-                last = "model-last.pt"
-            else:
-                # heads only (backbone stays last.ckpt)
-                state = {k: v.detach().cpu() for k, v in model.state_dict().items()
-                         if k.startswith(("class_head", "box_head", "no_obj", "logit_scale", "logit_shift"))}
-                name = f"heads-{step}.pt"
-                last = "heads-last.pt"
-            ck = dict(state=state, step=step, stats=stats,
-                      config=dict(ckpt=args.ckpt, open_vlm_repo=args.open_vlm_repo,
-                                  backbone_kind=args.backbone_kind, model_id=args.model_id,
-                                  data=args.objdet_aug or "datav0",
-                                  batch_size=args.batch_size, lr=args.lr,
-                                  unfreeze_clip=bool(args.unfreeze_clip), clip_lr=args.clip_lr,
-                                  seed=args.seed, image_size=args.image_size, embed_dim=embed_dim,
-                                  negatives=args.negatives,
-                                  balance_alpha=args.balance_alpha, balance_cap=args.balance_cap,
-                                  split_at=args.split_at, augment=not args.no_augment))
-            torch.save(ck, os.path.join(args.out_dir, name))
-            torch.save(ck, os.path.join(args.out_dir, last))
-            print(f"saved checkpoint -> {os.path.join(args.out_dir, name)}", flush=True)
-
-    if distributed:
-        dist.barrier()
+        if done % args.log_every == 0 or done == start + 1:
+            log(dict(step=done, **{k: round(v, 4) for k, v in totals.items()},
+                     lr=opt.param_groups[0]["lr"], vocab=len(bank), skipped=skipped,
+                     sec=round(time.time() - t0, 1)))
+        if val_loader is not None and (done % args.val_every == 0 or done == args.steps):
+            if main_rank:
+                neg_pool = sorted(set(bank) | holdout)
+                metrics = evaluate(model, val_loader, text, neg_pool, holdout, device, autocast,
+                                   args.val_samples)
+                log(dict(step=done, **metrics))
+                if metrics["ap50"] is not None and metrics["ap50"] > best:
+                    best = metrics["ap50"]
+                    save(done, "best.pt")
+            if world > 1:
+                dist.barrier()
+            model.train()
+        stopping = all_reduce(len(stop), dist.ReduceOp.MAX) > 0
+        if done % args.save_every == 0 or done == args.steps or stopping:
+            save(done)
+        if stopping:
+            break
+    if world > 1:
         dist.destroy_process_group()
-    if is_main:
-        print(f"done. {n_samples} images in {time.time()-t0:.0f}s | checkpoints in {args.out_dir}")
 
 
 if __name__ == "__main__":

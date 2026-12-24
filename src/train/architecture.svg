@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1560 1050" font-family="Helvetica, Arial, sans-serif" font-size="13">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#555"/>
+    </marker>
+  </defs>
+  <rect width="1560" height="1050" fill="#fbfbfd"/>
+
+  <!-- column headers -->
+  <text x="185" y="34" text-anchor="middle" font-size="17" font-weight="bold" fill="#1a5fb4">data.py — dataset</text>
+  <text x="565" y="34" text-anchor="middle" font-size="17" font-weight="bold" fill="#c64600">model.py — frozen CLIP ViT-L/14</text>
+  <text x="985" y="34" text-anchor="middle" font-size="17" font-weight="bold" fill="#2e7d32">model.py — trainable heads</text>
+  <text x="1385" y="34" text-anchor="middle" font-size="17" font-weight="bold" fill="#7b1fa2">loss.py / train.py / predict.py</text>
+
+  <!-- ================= DATA COLUMN ================= -->
+  <rect x="30" y="55" width="310" height="86" rx="8" fill="#eaf2fb" stroke="#1a5fb4"/>
+  <text x="185" y="78" text-anchor="middle" font-weight="bold">on-disk sources</text>
+  <text x="45" y="99">JSONL manifest: {image, masks.npy, keywords[]}</text>
+  <text x="45" y="117">parquet + masks/block_XX/{stem}.npy + _map.csv</text>
+  <text x="45" y="135" font-size="11" fill="#a00">⚠ real datav1/v2 layout differs — see notes</text>
+
+  <rect x="30" y="175" width="310" height="150" rx="8" fill="#eaf2fb" stroke="#1a5fb4"/>
+  <text x="185" y="198" text-anchor="middle" font-weight="bold">_load(): per-sample filtering</text>
+  <text x="45" y="220">image → RGB → resize 448×448 → /255</text>
+  <text x="45" y="240">masks (L,256,256) bool, one layer / keyword</text>
+  <text x="45" y="260">drop layer if: empty · STOPLIST · excluded</text>
+  <text x="60" y="278">· coverage &gt; 0.9</text>
+  <text x="45" y="298">--split-instances: ndimage.label → 1 inst/CC</text>
+  <text x="45" y="316">min_pixels ≥ 4 · keep top-100 instances by area</text>
+
+  <rect x="30" y="360" width="310" height="96" rx="8" fill="#eaf2fb" stroke="#1a5fb4"/>
+  <text x="185" y="383" text-anchor="middle" font-weight="bold">tensorise</text>
+  <text x="45" y="405">masks → area-interp → (G,112,112) float [0,1]</text>
+  <text x="45" y="425">augment: flip + rot90 (image &amp; mask identically)</text>
+  <text x="45" y="445">shard by DDP rank × dataloader worker</text>
+
+  <rect x="30" y="490" width="310" height="70" rx="8" fill="#dce9f7" stroke="#1a5fb4"/>
+  <text x="185" y="513" text-anchor="middle" font-weight="bold">collate → batch</text>
+  <text x="45" y="535">image (B,3,448,448) · masks list[(G,112,112)]</text>
+  <text x="45" y="553">keywords[G] · present (never used as negatives)</text>
+
+  <!-- ================= BACKBONE ================= -->
+  <rect x="390" y="175" width="350" height="86" rx="8" fill="#fdf0e7" stroke="#c64600"/>
+  <text x="565" y="198" text-anchor="middle" font-weight="bold">CLIP norm + vision tower (frozen)</text>
+  <text x="405" y="220">x → (x − CLIP_MEAN) / CLIP_STD</text>
+  <text x="405" y="240">24 layers · width 1024 · patch 14 · 448→32×32</text>
+  <text x="405" y="258">= 1024 patch tokens (+CLS), pos-embed interp</text>
+
+  <rect x="390" y="300" width="350" height="86" rx="8" fill="#fdf0e7" stroke="#c64600"/>
+  <text x="565" y="323" text-anchor="middle" font-weight="bold">forward hooks on layers 6 / 12 / 18 / 24</text>
+  <text x="405" y="345">capture hidden states, drop CLS token</text>
+  <text x="405" y="363">4 levels × (B, 1024 tokens, 1024 dim)</text>
+  <text x="405" y="381" font-size="11" fill="#555">frozen ⇒ no grad through backbone (unless --unfreeze)</text>
+
+  <rect x="390" y="425" width="350" height="70" rx="8" fill="#fdf0e7" stroke="#c64600"/>
+  <text x="565" y="448" text-anchor="middle" font-weight="bold">last-layer tokens</text>
+  <text x="405" y="470">tokens = post_layernorm(level-24)</text>
+  <text x="405" y="488">(B, 1024, 1024) → feeds all three token heads</text>
+
+  <rect x="390" y="555" width="350" height="86" rx="8" fill="#fdf0e7" stroke="#c64600"/>
+  <text x="565" y="578" text-anchor="middle" font-weight="bold">text tower (frozen) + TextCache</text>
+  <text x="405" y="600">template "a satellite image of {}" → tokens</text>
+  <text x="405" y="618">→ text_projection → L2-normalise (K,768)</text>
+  <text x="405" y="636" font-size="11" fill="#555">exact cache: text tower never trains</text>
+
+  <!-- ================= HEADS ================= -->
+  <rect x="790" y="150" width="390" height="150" rx="8" fill="#e9f5ea" stroke="#2e7d32"/>
+  <text x="985" y="173" text-anchor="middle" font-weight="bold">PixelDecoder → pixel field F (B,256,112,112)</text>
+  <text x="805" y="195">Σ_layers LayerNorm+Linear(1024→256)  (sum-fuse)</text>
+  <text x="805" y="213">→ reshape (B,256,32,32) ⊕ 2 coord channels</text>
+  <text x="805" y="231">→ conv3×3 fuse → GroupNorm+GELU</text>
+  <text x="805" y="249">→ ConvT×2 (stride2: 32→64→128) → GN+GELU</text>
+  <text x="805" y="267">→ bilinear interp → 112×112 → conv3×3 → conv1×1</text>
+  <text x="805" y="288" font-size="11" fill="#555">all heads trainable: ~40 param tensors, lr 1e-4</text>
+
+  <rect x="790" y="330" width="390" height="128" rx="8" fill="#e9f5ea" stroke="#2e7d32"/>
+  <text x="985" y="353" text-anchor="middle" font-weight="bold">token heads (per patch token, B×1024)</text>
+  <text x="805" y="375">mask_mlp 1024→256→256→256 → mask_emb</text>
+  <text x="805" y="393">class_head Linear(1024→768, init = CLIP visual_proj)</text>
+  <text x="805" y="411">→ L2-norm → class_emb (B,1024,768)</text>
+  <text x="805" y="429">objectness MLP 1024→256→1 → obj (B,1024)</text>
+  <text x="805" y="447" font-size="11" fill="#555">scalars: mask_bias=−2 · class_bias=log(.01/.99) · scale</text>
+
+  <rect x="790" y="490" width="390" height="96" rx="8" fill="#e9f5ea" stroke="#2e7d32"/>
+  <text x="985" y="513" text-anchor="middle" font-weight="bold">mask_logits (dot-product, YOCO-style)</text>
+  <text x="805" y="535">logits = mask_emb · F / √256 + mask_bias</text>
+  <text x="805" y="553">computed only for tokens that are needed</text>
+  <text x="805" y="571" font-size="11" fill="#555">(train: matched tokens; infer: top-k tokens)</text>
+
+  <!-- ================= LOSS / TRAIN / PREDICT ================= -->
+  <rect x="1230" y="150" width="300" height="170" rx="8" fill="#f5eaf9" stroke="#7b1fa2"/>
+  <text x="1380" y="173" text-anchor="middle" font-weight="bold">loss.py — one-to-one match</text>
+  <text x="1245" y="195">Hungarian: 1024 tokens ↔ G GT masks</text>
+  <text x="1245" y="213">cost = 2·focal(cls) + 1·focal(obj)</text>
+  <text x="1245" y="231">      + 5·BCE + 5·dice + 2·center-prior</text>
+  <text x="1245" y="253">losses (÷ num_pos, summed over batch):</text>
+  <text x="1245" y="271">cls focal ×2 (valid mask), obj focal ×1,</text>
+  <text x="1245" y="289">BCE ×5 + Dice ×5 on matched masks</text>
+  <text x="1245" y="307" font-size="11" fill="#555">dynamic vocab: positives + 100 sampled negatives</text>
+
+  <rect x="1230" y="350" width="300" height="128" rx="8" fill="#f5eaf9" stroke="#7b1fa2"/>
+  <text x="1380" y="373" text-anchor="middle" font-weight="bold">train.py — loop</text>
+  <text x="1245" y="395">AdamW · warmup 1k + cosine (floor 5%)</text>
+  <text x="1245" y="413">AMP bf16/fp16 · grad-clip 1.0 · DDP</text>
+  <text x="1245" y="431">val AP50 @112²: own keywords + 30 absent</text>
+  <text x="1245" y="449">ckpt: trainable weights only (+opt/sched/step)</text>
+  <text x="1245" y="467" font-size="11" fill="#555">atomic save · SIGTERM → clean stop · resume</text>
+
+  <rect x="1230" y="510" width="300" height="150" rx="8" fill="#f5eaf9" stroke="#7b1fa2"/>
+  <text x="1380" y="533" text-anchor="middle" font-weight="bold">predict() — inference</text>
+  <text x="1245" y="555">logits = scale·(class_emb·textᵀ) + class_bias</text>
+  <text x="1245" y="573">score = √( σ(logits) · σ(objectness) )</text>
+  <text x="1245" y="591">top-300 (token,class) → mask σ &gt; 0.5</text>
+  <text x="1245" y="609">drop area=0 · score ×= mean-confidence</text>
+  <text x="1245" y="627">per-class IoU-NMS (0.5) · max 100 dets</text>
+  <text x="1245" y="648" font-size="11" fill="#555">keywords encoded on the fly → open-vocab</text>
+
+  <!-- ================= ARROWS ================= -->
+  <path d="M 185 141 L 185 173" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <path d="M 185 325 L 185 358" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <path d="M 185 456 L 185 488" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <path d="M 340 525 C 365 525 365 218 388 218" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <path d="M 565 261 L 565 298" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <path d="M 565 386 L 565 423" stroke="#555" marker-end="url(#arr)" fill="none"/>
+
+  <!-- hooks -> pixel decoder -->
+  <path d="M 740 330 C 765 330 765 210 788 210" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <!-- last layer tokens -> token heads -->
+  <path d="M 740 460 C 765 460 765 390 788 390" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <!-- text tower -> loss/predict (K,768) -->
+  <path d="M 740 600 C 1000 600 1000 585 1228 585" stroke="#555" marker-end="url(#arr)" fill="none" stroke-dasharray="6 4"/>
+  <!-- pixel field + mask_emb -> mask_logits -->
+  <path d="M 985 300 L 985 328" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <path d="M 985 458 L 985 488" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <!-- mask_logits -> loss -->
+  <path d="M 1180 530 C 1205 530 1205 300 1228 300" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <!-- class_emb/objectness -> loss -->
+  <path d="M 1180 420 C 1205 420 1205 250 1228 250" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <!-- loss -> loop -->
+  <path d="M 1380 320 L 1380 348" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <!-- loop -> predict -->
+  <path d="M 1380 478 L 1380 508" stroke="#555" marker-end="url(#arr)" fill="none"/>
+  <!-- batch masks (GT) -> loss -->
+  <path d="M 340 545 C 700 700 1100 690 1370 330 " stroke="#999" marker-end="url(#arr)" fill="none" stroke-dasharray="3 4"/>
+  <text x="700" y="712" font-size="11" fill="#777">GT masks (G,112,112) + keywords → Hungarian targets</text>
+
+  <!-- legend / notes -->
+  <rect x="30" y="640" width="1500" height="380" rx="10" fill="#ffffff" stroke="#bbb"/>
+  <text x="50" y="668" font-weight="bold" font-size="15">Data flow summary (per training step)</text>
+  <text x="50" y="692">1. dataset yields image (B,3,448,448)∈[0,1], per-image GT masks (G,112,112)∈[0,1], keywords, present-set.</text>
+  <text x="50" y="712">2. frozen CLIP ViT-L/14 encodes the image; hooks grab layers 6/12/18/24 (CLS dropped) → 4 levels of 1024×1024 tokens.</text>
+  <text x="50" y="732">3. PixelDecoder sum-fuses the 4 levels (each LayerNorm+Linear to 256), adds coords, conv-fuses, trans-conv upsamples</text>
+  <text x="66" y="750">32→64→128, bilinear-resizes to 112² → dense pixel field F (B,256,112,112).</text>
+  <text x="50" y="770">4. last-layer tokens fan out to: mask_mlp (per-token mask vector), class_head (CLIP-aligned, L2-normed, 768-d), objectness MLP.</text>
+  <text x="50" y="790">5. per-step vocab = batch positives + 100 negatives; frozen text tower embeds them (cached) → (K,768).</text>
+  <text x="50" y="810">6. Hungarian matches G GT masks to G of the 1024 tokens (cost: focal-cls + focal-obj + BCE + dice + center prior).</text>
+  <text x="50" y="830">7. losses only on matched (token, mask) pairs: BCE+Dice on masks; focal on cls (valid entries) and objectness; ÷num_pos.</text>
+  <text x="50" y="850">8. inference: score = √(σ(class-logit)·σ(obj)) per (token,class); mask = σ(mask_emb·F/√C + bias)&gt;0.5; area/quality filter, per-class NMS.</text>
+  <text x="50" y="880" font-weight="bold">Key design points</text>
+  <text x="50" y="900">• decoder-free / decoder-free-ish: no cross-attention decoder — masks are dot products between token embeddings and a dense pixel field.</text>
+  <text x="50" y="918">• class head initialised from CLIP's visual projection ⇒ zero-shot behaviour at step 0 for seen-style keywords.</text>
+  <text x="50" y="936">• one-to-one Hungarian assignment ⇒ no set prediction ambiguity; objectness separates "is there an object" from "which class".</text>
+  <text x="50" y="954">• open vocabulary at inference: any keyword string is embedded by the frozen text tower on the fly.</text>
+  <text x="50" y="972">• STOPLIST + coverage&gt;0.9 + present-set bookkeeping keep scene-level words from being learned as objects or used as negatives.</text>
+  <text x="50" y="998" font-weight="bold" fill="#a00">⚠ Verified incompatibility: data.py's parquet reader expects columns [image, img_name], mask dirs named like the parquet stem, and per-stem {stem}_map.csv with an "object" column.</text>
+  <text x="50" y="1016">datav1/datav2 actually have: image-XX.parquet [file_name, image_bytes, …], masks/mask-XX/, one block-level mask-XX.csv [file_name, key_elements]. JSONL-manifest path works unchanged.</text>
+</svg>

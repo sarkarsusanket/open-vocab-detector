@@ -47,9 +47,9 @@ def main():
 
     from transformers import AutoTokenizer
     from src.train.backbone import load_frozen_clip
-    from src.train.owlvit import OwlViTDetector
+    from ovod.src.train.model import OwlViTDetector
     from src.train.objdet_aug import ObjDetAugDataset
-    from src.train.obb import obb3_to_4
+    from ovod.src.train.loss import obb3_to_4
 
     ds = ObjDetAugDataset(ROOT, split="val", image_size=224, seed=0)
     cats = ds.categories

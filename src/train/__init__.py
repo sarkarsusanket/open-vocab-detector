@@ -1,7 +1,13 @@
-"""Training code for the EO open-vocabulary detector (OWL-ViT style heads on a frozen CLIP ViT)."""
-from src.train.owlvit import (  # noqa: F401
-    OwlViTDetector, obb_cost_rows, obb_cost_matrix, quad_iou, canonicalize,
-)
-from src.train.data import EoMaskDataset, mask_to_box, DEFAULT_STOPLIST, DEFAULT_MAX_COVERAGE  # noqa: F401
-from src.train.obb import poly_to_obb3, canonical_rect, obb3_to_4, quad_iou as quad_iou_np  # noqa: F401
-from src.train.objdet_aug import ObjDetAugDataset  # noqa: F401
+"""ovseg: decoder-free open-vocabulary segmenter (CLIP ViT backbone + light heads).
+
+Works both as a package (``import src.train`` / ``python -m src.train.train``)
+and as flat scripts run from inside this directory (``python train.py ...``).
+"""
+try:
+    from .model import OVSegmenter, TextCache, mask_logits, predict  # noqa: F401
+    from .data import KeywordMaskDataset, collate, clean  # noqa: F401
+    from .loss import compute_loss  # noqa: F401
+except ImportError:  # flat/script context: this dir is not imported as a package
+    from model import OVSegmenter, TextCache, mask_logits, predict  # noqa: F401
+    from data import KeywordMaskDataset, collate, clean  # noqa: F401
+    from loss import compute_loss  # noqa: F401

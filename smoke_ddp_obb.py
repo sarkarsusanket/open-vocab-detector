@@ -47,7 +47,7 @@ def main():
 
     from transformers import AutoTokenizer
     from src.train.backbone import load_frozen_clip
-    from src.train.owlvit import OwlViTDetector
+    from ovod.src.train.model import OwlViTDetector
     from src.train.objdet_aug import ObjDetAugDataset
     from src.train.train import to_device
 
